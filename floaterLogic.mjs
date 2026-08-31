@@ -1,0 +1,301 @@
+// Pure decision logic for the YouTube Floater plugin.
+// Plain data in (hyprctl -j snapshots), Hyprland dispatch commands out,
+// so everything here is unit-testable with `node --test` outside the shell.
+
+export const PLUGIN_ID = "io.github.comm4nd0.youtube-floater"
+export const HIDE_WORKSPACE = "special:youtube-floater"
+
+export const DEFAULTS = {
+  auto: true,
+  positions: ["top-right", "top-left", "bottom-right", "bottom-left"],
+  size: [480, 270],
+  margin: 12,
+  matchers: [
+    { class: "-youtube\\.com__" },
+    { title: "^Picture[-. ]in[-. ][Pp]icture$" },
+  ],
+  hideOnFullscreen: true,
+}
+
+const POSITION_RE = /^(top|bottom|center)(-(left|right|center))?$/
+
+export function normalizeConfig(raw) {
+  var cfg = {}
+  raw = raw && typeof raw === "object" ? raw : {}
+
+  cfg.auto = typeof raw.auto === "boolean" ? raw.auto : DEFAULTS.auto
+  cfg.hideOnFullscreen = typeof raw.hideOnFullscreen === "boolean" ? raw.hideOnFullscreen : DEFAULTS.hideOnFullscreen
+  cfg.margin = isFinite(raw.margin) && Number(raw.margin) >= 0 ? Number(raw.margin) : DEFAULTS.margin
+
+  var size = Array.isArray(raw.size) ? raw.size : []
+  cfg.size = size.length === 2 && Number(size[0]) > 0 && Number(size[1]) > 0
+    ? [Number(size[0]), Number(size[1])]
+    : DEFAULTS.size.slice()
+
+  var positions = Array.isArray(raw.positions)
+    ? raw.positions.filter(function (p) { return POSITION_RE.test(String(p)) })
+    : []
+  cfg.positions = positions.length > 0 ? positions.map(String) : DEFAULTS.positions.slice()
+
+  var matchers = Array.isArray(raw.matchers)
+    ? raw.matchers.filter(function (m) {
+        return m && typeof m === "object" && (typeof m.class === "string" || typeof m.title === "string")
+      })
+    : []
+  cfg.matchers = matchers.length > 0 ? matchers : DEFAULTS.matchers
+
+  return cfg
+}
+
+function toRegex(pattern) {
+  try { return new RegExp(pattern) } catch (e) { return null }
+}
+
+export function matchWindow(win, matchers) {
+  if (!win || win.mapped === false) return false
+  for (var i = 0; i < matchers.length; i++) {
+    var m = matchers[i]
+    var ok = true
+    if (typeof m.class === "string") {
+      var cre = toRegex(m.class)
+      ok = ok && cre !== null && cre.test(String(win.class || ""))
+    }
+    if (typeof m.title === "string") {
+      var tre = toRegex(m.title)
+      ok = ok && tre !== null && tre.test(String(win.title || ""))
+    }
+    if (ok) return true
+  }
+  return false
+}
+
+export function fullscreenLevel(win) {
+  if (win.fullscreen === true) return 2
+  var n = Number(win.fullscreen)
+  return isFinite(n) ? n : 0
+}
+
+// Monitor rect in the global logical coordinate space windows live in:
+// mode resolution divided by scale, width/height swapped for 90°/270° transforms.
+export function monitorRect(mon) {
+  var scale = Number(mon.scale) > 0 ? Number(mon.scale) : 1
+  var w = mon.width / scale
+  var h = mon.height / scale
+  if (Number(mon.transform || 0) % 2 === 1) {
+    var t = w; w = h; h = t
+  }
+  return { x: mon.x, y: mon.y, w: w, h: h }
+}
+
+export function workArea(mon, margin) {
+  var rect = monitorRect(mon)
+  var r = Array.isArray(mon.reserved) && mon.reserved.length === 4 ? mon.reserved : [0, 0, 0, 0]
+  return {
+    x: rect.x + r[0] + margin,
+    y: rect.y + r[1] + margin,
+    w: rect.w - r[0] - r[2] - margin * 2,
+    h: rect.h - r[1] - r[3] - margin * 2,
+  }
+}
+
+export function anchorRect(area, position, size) {
+  var m = POSITION_RE.exec(String(position))
+  var v = m ? m[1] : "top"
+  var hz = m && m[3] ? m[3] : "center"
+  var x = hz === "left" ? area.x
+    : hz === "right" ? area.x + area.w - size[0]
+    : area.x + (area.w - size[0]) / 2
+  var y = v === "top" ? area.y
+    : v === "bottom" ? area.y + area.h - size[1]
+    : area.y + (area.h - size[1]) / 2
+  return { x: Math.round(x), y: Math.round(y), w: size[0], h: size[1] }
+}
+
+export function overlapArea(a, b) {
+  if (!a || !b) return 0
+  var w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)
+  var h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y)
+  return w > 0 && h > 0 ? w * h : 0
+}
+
+export function windowRect(win) {
+  return { x: win.at[0], y: win.at[1], w: win.size[0], h: win.size[1] }
+}
+
+// `hyprctl -j activewindow` returns `{}` when nothing has focus (e.g. during
+// fullscreen transitions or when a layer surface holds focus).
+export function activeWindow(snap) {
+  var a = snap.active
+  return a && a.address && Array.isArray(a.at) && Array.isArray(a.size) ? a : null
+}
+
+function samePoint(a, b) {
+  return Math.abs(a.x - b.x) <= 2 && Math.abs(a.y - b.y) <= 2
+}
+
+// Hyprland 0.56+ (Omarchy 4) routes dispatches through the Lua config layer:
+// classic `hyprctl dispatch <string>` syntax is rejected, so commands are
+// emitted as structured objects and rendered to one `hyprctl eval` script.
+export function commandsToLua(commands) {
+  var lines = []
+  for (var i = 0; i < commands.length; i++) {
+    var c = commands[i]
+    if (!/^0x[0-9a-fA-F]+$/.test(String(c.address))) continue
+    var win = 'window = "address:' + c.address + '"'
+    switch (c.type) {
+    case "float":
+      lines.push('hl.dispatch(hl.dsp.window.float({ action = "on", ' + win + ' }))')
+      break
+    case "pin":
+      lines.push('hl.dispatch(hl.dsp.window.pin({ action = "' + (c.on ? "on" : "off") + '", ' + win + ' }))')
+      break
+    case "resize":
+      lines.push('hl.dispatch(hl.dsp.window.resize({ x = ' + Math.round(c.w) + ', y = ' + Math.round(c.h) + ', ' + win + ' }))')
+      break
+    case "move":
+      lines.push('hl.dispatch(hl.dsp.window.move({ x = ' + Math.round(c.x) + ', y = ' + Math.round(c.y) + ', ' + win + ' }))')
+      break
+    case "workspace":
+      var ws = typeof c.target === "number" ? String(c.target)
+        : /^special:[A-Za-z0-9._-]+$/.test(String(c.target)) ? '"' + c.target + '"'
+        : null
+      if (ws === null) continue
+      lines.push('hl.dispatch(hl.dsp.window.move({ workspace = ' + ws + ', silent = true, ' + win + ' }))')
+      break
+    }
+  }
+  return lines.join("\n")
+}
+
+// A monitor is blocked when its visible workspace holds a truly fullscreen
+// window (level >= 2). Maximized windows (level 1) don't block: the floater
+// overlays them like ordinary picture-in-picture.
+function monitorBlocked(mon, clients, managedAddress) {
+  var wsId = mon.activeWorkspace ? mon.activeWorkspace.id : null
+  for (var i = 0; i < clients.length; i++) {
+    var c = clients[i]
+    if (c.address === managedAddress) continue
+    if (c.workspace && c.workspace.id === wsId && fullscreenLevel(c) >= 2) return true
+  }
+  return false
+}
+
+// Pick where the floater should sit. Returns null when it should stay put.
+function choosePlacement(managed, mustPlace, snap, cfg) {
+  var active = activeWindow(snap)
+  var focused = active && active.address !== managed.address ? active : null
+  var focusRect = focused && fullscreenLevel(focused) < 2 ? windowRect(focused) : null
+  var current = windowRect(managed)
+
+  // Monitors in preference order: the floater's current one first.
+  var monitors = snap.monitors.slice().sort(function (a, b) {
+    return (a.id === managed.monitor ? 0 : 1) - (b.id === managed.monitor ? 0 : 1)
+  })
+
+  var fallback = null
+  for (var mi = 0; mi < monitors.length; mi++) {
+    var mon = monitors[mi]
+    if (monitorBlocked(mon, snap.clients, managed.address)) continue
+    var area = workArea(mon, cfg.margin)
+    if (area.w < cfg.size[0] || area.h < cfg.size[1]) continue
+    for (var pi = 0; pi < cfg.positions.length; pi++) {
+      var rect = anchorRect(area, cfg.positions[pi], cfg.size)
+      var overlap = focusRect ? overlapArea(rect, focusRect) : 0
+      if (overlap === 0) {
+        if (!mustPlace && samePoint(rect, current)) return null
+        return rect
+      }
+      if (fallback === null || overlap < fallback.overlap)
+        fallback = { rect: rect, overlap: overlap }
+    }
+  }
+  return fallback ? fallback.rect : null
+}
+
+// Main entry point. state: { address, cfgKey } (or {}). snap: parsed
+// { clients, monitors, active } from hyprctl -j. cfg: normalizeConfig output.
+// Returns { commands: [structured commands for commandsToLua], state: next }.
+export function decide(state, snap, cfg) {
+  var commands = []
+  var cfgKey = JSON.stringify([cfg.positions, cfg.size, cfg.margin])
+  var cfgChanged = state.cfgKey !== undefined && state.cfgKey !== cfgKey
+  var clients = Array.isArray(snap.clients) ? snap.clients : []
+  var monitors = Array.isArray(snap.monitors) ? snap.monitors : []
+  if (monitors.length === 0) return { commands: commands, state: state }
+
+  var managed = null
+  if (state.address) {
+    for (var i = 0; i < clients.length; i++)
+      if (clients[i].address === state.address) { managed = clients[i]; break }
+    if (!managed) return { commands: commands, state: {} }
+  } else if (cfg.auto) {
+    for (var j = 0; j < clients.length; j++) {
+      var c = clients[j]
+      var onOwnSpecial = c.workspace && c.workspace.name === HIDE_WORKSPACE
+      var onOtherSpecial = c.workspace && String(c.workspace.name).indexOf("special:") === 0 && !onOwnSpecial
+      if (!onOtherSpecial && matchWindow(c, cfg.matchers)) { managed = c; break }
+    }
+    if (!managed) return { commands: commands, state: {} }
+  } else {
+    return { commands: commands, state: state }
+  }
+
+  // The user fullscreened/maximized the player on purpose — hands off.
+  if (fullscreenLevel(managed) >= 1)
+    return { commands: commands, state: { address: managed.address, cfgKey: cfgKey } }
+
+  var adopting = state.address !== managed.address
+  var hidden = managed.workspace && managed.workspace.name === HIDE_WORKSPACE
+  var active = activeWindow(snap)
+  var focusedOnFloater = active !== null && active.address === managed.address
+
+  var eligible = monitors.filter(function (m) {
+    return !monitorBlocked(m, clients, managed.address)
+  })
+
+  var a = managed.address
+
+  if (hidden) {
+    if (eligible.length === 0) return { commands: commands, state: { address: a, cfgKey: cfgKey } }
+    // Restore onto the focused monitor when possible, else any unblocked one.
+    var target = eligible.filter(function (m) { return m.focused })[0] || eligible[0]
+    commands.push({ type: "workspace", address: a, target: target.activeWorkspace.id })
+    commands.push({ type: "pin", address: a, on: true })
+    var restoreRect = anchorRect(workArea(target, cfg.margin), cfg.positions[0], cfg.size)
+    commands.push({ type: "resize", address: a, w: cfg.size[0], h: cfg.size[1] })
+    commands.push({ type: "move", address: a, x: restoreRect.x, y: restoreRect.y })
+    return { commands: commands, state: { address: a, cfgKey: cfgKey } }
+  }
+
+  if (eligible.length === 0) {
+    if (cfg.hideOnFullscreen) {
+      commands.push({ type: "pin", address: a, on: false })
+      commands.push({ type: "workspace", address: a, target: HIDE_WORKSPACE })
+    }
+    return { commands: commands, state: { address: a, cfgKey: cfgKey } }
+  }
+
+  if (adopting || cfgChanged) {
+    if (!managed.floating) commands.push({ type: "float", address: a })
+    if (!managed.pinned) commands.push({ type: "pin", address: a, on: true })
+    if (managed.size[0] !== cfg.size[0] || managed.size[1] !== cfg.size[1])
+      commands.push({ type: "resize", address: a, w: cfg.size[0], h: cfg.size[1] })
+  }
+
+  var floaterMonitorBlocked = !eligible.some(function (m) { return m.id === managed.monitor })
+
+  // Leave the floater alone while the user is interacting with it.
+  if (!focusedOnFloater || floaterMonitorBlocked) {
+    var mustPlace = adopting || floaterMonitorBlocked || cfgChanged
+    var overlapsFocus = false
+    if (!mustPlace && active !== null && active.address !== managed.address)
+      overlapsFocus = overlapArea(windowRect(managed), windowRect(active)) > 0
+    if (mustPlace || overlapsFocus) {
+      var rect = choosePlacement(managed, mustPlace, snap, cfg)
+      if (rect && !samePoint(rect, windowRect(managed)))
+        commands.push({ type: "move", address: a, x: rect.x, y: rect.y })
+    }
+  }
+
+  return { commands: commands, state: { address: a, cfgKey: cfgKey } }
+}

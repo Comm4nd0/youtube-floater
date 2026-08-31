@@ -1,0 +1,13 @@
+{
+  "name": "youtube-floater",
+  "version": "0.1.0",
+  "description": "Omarchy shell plugin: keeps the YouTube player floating above tiles while dodging the window you are working in.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

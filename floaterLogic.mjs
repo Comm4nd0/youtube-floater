@@ -133,6 +133,12 @@ function samePoint(a, b) {
   return Math.abs(a.x - b.x) <= 2 && Math.abs(a.y - b.y) <= 2
 }
 
+function rectInside(inner, outer, tol) {
+  return inner.x >= outer.x - tol && inner.y >= outer.y - tol &&
+    inner.x + inner.w <= outer.x + outer.w + tol &&
+    inner.y + inner.h <= outer.y + outer.h + tol
+}
+
 // Hyprland 0.56+ (Omarchy 4) routes dispatches through the Lua config layer:
 // classic `hyprctl dispatch <string>` syntax is rejected, so commands are
 // emitted as structured objects and rendered to one `hyprctl eval` script.
@@ -181,7 +187,11 @@ function monitorBlocked(mon, clients, managedAddress) {
 }
 
 // Pick where the floater should sit. Returns null when it should stay put.
-function choosePlacement(managed, mustPlace, snap, cfg) {
+// `size` is the size the floater will have after this cycle's commands: the
+// window's real size normally, cfg.size when a resize is being issued —
+// anchoring a manually resized window with cfg.size would hang it off the
+// monitor edge.
+function choosePlacement(managed, mustPlace, snap, cfg, size) {
   var active = activeWindow(snap)
   var focused = active && active.address !== managed.address ? active : null
   var focusRect = focused && fullscreenLevel(focused) < 2 ? windowRect(focused) : null
@@ -197,9 +207,9 @@ function choosePlacement(managed, mustPlace, snap, cfg) {
     var mon = monitors[mi]
     if (monitorBlocked(mon, snap.clients, managed.address)) continue
     var area = workArea(mon, cfg.margin)
-    if (area.w < cfg.size[0] || area.h < cfg.size[1]) continue
+    if (area.w < size[0] || area.h < size[1]) continue
     for (var pi = 0; pi < cfg.positions.length; pi++) {
-      var rect = anchorRect(area, cfg.positions[pi], cfg.size)
+      var rect = anchorRect(area, cfg.positions[pi], size)
       var overlap = focusRect ? overlapArea(rect, focusRect) : 0
       if (overlap === 0) {
         if (!mustPlace && samePoint(rect, current)) return null
@@ -261,8 +271,9 @@ export function decide(state, snap, cfg) {
     var target = eligible.filter(function (m) { return m.focused })[0] || eligible[0]
     commands.push({ type: "workspace", address: a, target: target.activeWorkspace.id })
     commands.push({ type: "pin", address: a, on: true })
-    var restoreRect = anchorRect(workArea(target, cfg.margin), cfg.positions[0], cfg.size)
-    commands.push({ type: "resize", address: a, w: cfg.size[0], h: cfg.size[1] })
+    // Keep whatever size the window had when it was hidden (it may have been
+    // resized by hand); only re-place it.
+    var restoreRect = anchorRect(workArea(target, cfg.margin), cfg.positions[0], managed.size)
     commands.push({ type: "move", address: a, x: restoreRect.x, y: restoreRect.y })
     return { commands: commands, state: { address: a, cfgKey: cfgKey } }
   }
@@ -286,12 +297,19 @@ export function decide(state, snap, cfg) {
 
   // Leave the floater alone while the user is interacting with it.
   if (!focusedOnFloater || floaterMonitorBlocked) {
-    var mustPlace = adopting || floaterMonitorBlocked || cfgChanged
+    // A floater hanging off every monitor (e.g. anchored while smaller, then
+    // resized by hand over the edge) spans screens or renders clipped, so
+    // re-place it even though nothing else changed.
+    var offScreen = !monitors.some(function (m) {
+      return rectInside(windowRect(managed), monitorRect(m), 2)
+    })
+    var mustPlace = adopting || floaterMonitorBlocked || cfgChanged || offScreen
     var overlapsFocus = false
     if (!mustPlace && active !== null && active.address !== managed.address)
       overlapsFocus = overlapArea(windowRect(managed), windowRect(active)) > 0
     if (mustPlace || overlapsFocus) {
-      var rect = choosePlacement(managed, mustPlace, snap, cfg)
+      var willResize = commands.some(function (c) { return c.type === "resize" })
+      var rect = choosePlacement(managed, mustPlace, snap, cfg, willResize ? cfg.size : managed.size)
       if (rect && !samePoint(rect, windowRect(managed)))
         commands.push({ type: "move", address: a, x: rect.x, y: rect.y })
     }

@@ -199,9 +199,29 @@ test("stays hidden while fullscreen persists, restores when it ends", () => {
   assert.deepEqual(after.commands, [
     { type: "workspace", address: "0xaaa", target: 1 },
     { type: "pin", address: "0xaaa", on: true },
-    { type: "resize", address: "0xaaa", w: 480, h: 270 },
     { type: "move", address: "0xaaa", x: 1556, y: 34 },
   ])
+})
+
+test("anchors with the window's real size after a manual resize", () => {
+  // User resized the floater to 800x450; the old top-right x for a 480-wide
+  // window (1556) would hang 308px past the 2048px monitor edge.
+  const yt = win({ at: [1556, 34], size: [800, 450] })
+  const focus = tile({ at: [1032, 30], size: [1008, 1114] }) // overlaps it
+  const mon2 = monitor({ id: 1, name: "DP-1", x: 2048, focused: false, activeWorkspace: { id: 6, name: "6" } })
+  const snap = { clients: [yt, focus], monitors: [monitor(), mon2], active: focus }
+  const res = decide({ address: "0xaaa", cfgKey: CFG_KEY }, snap, CFG)
+  // top-left is the first anchor clear of the focused tile; sized for 800x450.
+  assert.deepEqual(res.commands, [{ type: "move", address: "0xaaa", x: 12, y: 34 }])
+})
+
+test("re-places a floater that spans monitors even when nothing has focus", () => {
+  // At x=1800 an 800-wide window crosses the 2048px monitor boundary.
+  const yt = win({ at: [1800, 34], size: [800, 450] })
+  const mon2 = monitor({ id: 1, name: "DP-1", x: 2048, focused: false, activeWorkspace: { id: 6, name: "6" } })
+  const snap = { clients: [yt], monitors: [monitor(), mon2], active: null }
+  const res = decide({ address: "0xaaa", cfgKey: CFG_KEY }, snap, CFG)
+  assert.deepEqual(res.commands, [{ type: "move", address: "0xaaa", x: 1236, y: 34 }])
 })
 
 test("leaves the player alone when the user fullscreened it themselves", () => {

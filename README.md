@@ -35,6 +35,11 @@ Picture-in-Picture window) and it just works.
 - **Respectful**: it never moves the player while you're focused on it, leaves
   it alone if you fullscreen/maximize the player yourself, and won't touch a
   manually dragged position until it gets in the way again.
+- **Remembers your size**: resize the player by hand and that size sticks — it
+  is used instead of `size` for every later player, surviving window closes
+  and shell restarts (stored in `~/.local/state/youtube-floater/`). Resize
+  back to exactly the configured `size`, or edit `size` in the config, to
+  forget it.
 
 ## Configuration
 
@@ -64,7 +69,7 @@ All settings live on the plugin's entry in `~/.config/omarchy/shell.json`
 |-----|---------|---------|
 | `auto` | `true` | Automatically manage matching windows when they open. Set `false` to disable without uninstalling. |
 | `positions` | `["top-right", "top-left", "bottom-right", "bottom-left"]` | Ordered anchor preference. Valid values: `top-left`, `top-right`, `top-center`, `bottom-left`, `bottom-right`, `bottom-center`, `center-left`, `center-right`, `center`. |
-| `size` | `[480, 270]` | Player size in logical pixels (16:9 by default). |
+| `size` | `[480, 270]` | Player size in logical pixels (16:9 by default). A manual resize of the player takes precedence until you resize back or change this value. |
 | `margin` | `12` | Gap between the player and screen/bar edges. |
 | `matchers` | YouTube webapp + PiP | Which windows to manage. Each matcher has a `class` and/or `title` regex; a window matching any matcher is adopted. Add `{ "class": "^mpv$" }` for mpv, tweak for Twitch, etc. |
 | `hideOnFullscreen` | `true` | Hide to a special workspace when fullscreen leaves nowhere to go. Set `false` to overlay fullscreen windows instead. |

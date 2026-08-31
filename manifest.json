@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.comm4nd0.youtube-floater",
   "name": "YouTube Floater",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Comm4nd0",
   "license": "MIT",
   "description": "Keeps the YouTube player (webapp or Picture-in-Picture) floating and pinned above all tiles, automatically dodging the window you are working in.",

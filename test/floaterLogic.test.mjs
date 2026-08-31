@@ -104,7 +104,10 @@ test("adopts a matching tiled window: float, pin, resize, place", () => {
   const yt = win({ floating: false, pinned: false, at: [8, 30], size: [1016, 1114] })
   const snap = { clients: [yt, tile({ at: [1032, 30], size: [1008, 1114], address: "0xccc" })], monitors: [monitor()], active: null }
   const res = decide({}, snap, CFG)
-  assert.deepEqual(res.state, { address: "0xaaa", cfgKey: CFG_KEY })
+  assert.deepEqual(res.state, {
+    address: "0xaaa", cfgKey: CFG_KEY,
+    pendingResize: { to: [480, 270], from: [1016, 1114] },
+  })
   assert.deepEqual(res.commands, [
     { type: "float", address: "0xaaa" },
     { type: "pin", address: "0xaaa", on: true },
@@ -213,6 +216,65 @@ test("anchors with the window's real size after a manual resize", () => {
   const res = decide({ address: "0xaaa", cfgKey: CFG_KEY }, snap, CFG)
   // top-left is the first anchor clear of the focused tile; sized for 800x450.
   assert.deepEqual(res.commands, [{ type: "move", address: "0xaaa", x: 12, y: 34 }])
+})
+
+test("remembers a manual resize and reuses it for the next player", () => {
+  // User resized the floater to 800x450: the size is remembered in state.
+  const yt = win({ at: [12, 34], size: [800, 450] })
+  const seen = decide({ address: "0xaaa", cfgKey: CFG_KEY }, { clients: [yt], monitors: [monitor()], active: null }, CFG)
+  assert.deepEqual(seen.commands, [])
+  assert.deepEqual(seen.state, { address: "0xaaa", cfgKey: CFG_KEY, userSize: [800, 450] })
+
+  // The window closes: the size survives even though the address is gone.
+  const closed = decide(seen.state, { clients: [tile()], monitors: [monitor()], active: null }, CFG)
+  assert.deepEqual(closed.state, { userSize: [800, 450] })
+
+  // A new player opens: adopted at the remembered size, not cfg.size.
+  const fresh = win({ address: "0xddd", floating: false, pinned: false, at: [8, 30], size: [1016, 1114] })
+  const adopted = decide(closed.state, { clients: [fresh], monitors: [monitor()], active: null }, CFG)
+  assert.deepEqual(adopted.commands, [
+    { type: "float", address: "0xddd" },
+    { type: "pin", address: "0xddd", on: true },
+    { type: "resize", address: "0xddd", w: 800, h: 450 },
+    { type: "move", address: "0xddd", x: 1236, y: 34 }, // top-right for 800 wide
+  ])
+  assert.deepEqual(adopted.state.userSize, [800, 450])
+})
+
+test("resizing back to cfg.size by hand forgets the remembered size", () => {
+  const yt = win({ at: [1556, 34], size: [480, 270] })
+  const snap = { clients: [yt], monitors: [monitor()], active: null }
+  const res = decide({ address: "0xaaa", cfgKey: CFG_KEY, userSize: [800, 450] }, snap, CFG)
+  assert.deepEqual(res.commands, [])
+  assert.deepEqual(res.state, { address: "0xaaa", cfgKey: CFG_KEY })
+})
+
+test("editing size in config overrides the remembered size", () => {
+  const yt = win({ at: [12, 34], size: [800, 450] })
+  const snap = { clients: [yt], monitors: [monitor()], active: null }
+  const cfg = normalizeConfig({ size: [640, 360] })
+  const res = decide({ address: "0xaaa", cfgKey: CFG_KEY, userSize: [800, 450] }, snap, cfg)
+  assert.deepEqual(res.commands, [
+    { type: "resize", address: "0xaaa", w: 640, h: 360 },
+    { type: "move", address: "0xaaa", x: 1396, y: 34 },
+  ])
+  assert.equal(res.state.userSize, undefined)
+})
+
+test("does not mistake its own in-flight resize for a user resize", () => {
+  const fresh = win({ floating: false, pinned: false, at: [8, 30], size: [1016, 1114] })
+  const adopted = decide({}, { clients: [fresh], monitors: [monitor()], active: null }, CFG)
+
+  // Next snapshot arrives before the dispatched resize lands: the still-large
+  // window must not be recorded as a user-chosen size.
+  const before = decide(adopted.state, { clients: [fresh], monitors: [monitor()], active: null }, CFG)
+  assert.equal(before.state.userSize, undefined)
+  assert.deepEqual(before.state.pendingResize, { to: [480, 270], from: [1016, 1114] })
+
+  // Once the resize lands at cfg.size, the pending marker clears silently.
+  const landed = win({ at: [1556, 34], size: [480, 270] })
+  const after = decide(before.state, { clients: [landed], monitors: [monitor()], active: null }, CFG)
+  assert.deepEqual(after.state, { address: "0xaaa", cfgKey: CFG_KEY })
 })
 
 test("re-places a floater that spans monitors even when nothing has focus", () => {

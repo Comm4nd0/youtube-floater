@@ -133,6 +133,20 @@ function samePoint(a, b) {
   return Math.abs(a.x - b.x) <= 2 && Math.abs(a.y - b.y) <= 2
 }
 
+function validSize(s) {
+  return Array.isArray(s) && s.length === 2 && Number(s[0]) > 0 && Number(s[1]) > 0
+}
+
+function sameSize(a, b) {
+  return a[0] === b[0] && a[1] === b[1]
+}
+
+// State to keep when there is no managed window: only the remembered
+// user-set size, so the next player opens at the size the user chose.
+function rememberedState(state) {
+  return validSize(state.userSize) ? { userSize: state.userSize } : {}
+}
+
 function rectInside(inner, outer, tol) {
   return inner.x >= outer.x - tol && inner.y >= outer.y - tol &&
     inner.x + inner.w <= outer.x + outer.w + tol &&
@@ -188,9 +202,8 @@ function monitorBlocked(mon, clients, managedAddress) {
 
 // Pick where the floater should sit. Returns null when it should stay put.
 // `size` is the size the floater will have after this cycle's commands: the
-// window's real size normally, cfg.size when a resize is being issued —
-// anchoring a manually resized window with cfg.size would hang it off the
-// monitor edge.
+// window's real size normally, the target size when a resize is being issued —
+// anchoring with the wrong one would hang the window off the monitor edge.
 function choosePlacement(managed, mustPlace, snap, cfg, size) {
   var active = activeWindow(snap)
   var focused = active && active.address !== managed.address ? active : null
@@ -222,8 +235,9 @@ function choosePlacement(managed, mustPlace, snap, cfg, size) {
   return fallback ? fallback.rect : null
 }
 
-// Main entry point. state: { address, cfgKey } (or {}). snap: parsed
-// { clients, monitors, active } from hyprctl -j. cfg: normalizeConfig output.
+// Main entry point. state: { address, cfgKey, userSize?, pendingResize? }
+// (or {}). snap: parsed { clients, monitors, active } from hyprctl -j.
+// cfg: normalizeConfig output.
 // Returns { commands: [structured commands for commandsToLua], state: next }.
 export function decide(state, snap, cfg) {
   var commands = []
@@ -237,7 +251,7 @@ export function decide(state, snap, cfg) {
   if (state.address) {
     for (var i = 0; i < clients.length; i++)
       if (clients[i].address === state.address) { managed = clients[i]; break }
-    if (!managed) return { commands: commands, state: {} }
+    if (!managed) return { commands: commands, state: rememberedState(state) }
   } else if (cfg.auto) {
     for (var j = 0; j < clients.length; j++) {
       var c = clients[j]
@@ -245,14 +259,32 @@ export function decide(state, snap, cfg) {
       var onOtherSpecial = c.workspace && String(c.workspace.name).indexOf("special:") === 0 && !onOwnSpecial
       if (!onOtherSpecial && matchWindow(c, cfg.matchers)) { managed = c; break }
     }
-    if (!managed) return { commands: commands, state: {} }
+    if (!managed) return { commands: commands, state: rememberedState(state) }
   } else {
     return { commands: commands, state: state }
   }
 
+  var a = managed.address
+
+  // The size the user last set by hand; an explicit config edit beats it.
+  var userSize = !cfgChanged && validSize(state.userSize) ? state.userSize : undefined
+  // A resize we dispatched but have not yet seen land. Any size change since
+  // it was issued settles it (it landed, was clamped, or the user overrode
+  // it) — the plain observation logic below takes over from there.
+  var pendingResize = state.pendingResize &&
+    validSize(state.pendingResize.to) && validSize(state.pendingResize.from)
+    ? state.pendingResize : undefined
+  if (pendingResize && !sameSize(managed.size, pendingResize.from)) pendingResize = undefined
+
+  function outState() {
+    var next = { address: a, cfgKey: cfgKey }
+    if (userSize) next.userSize = userSize
+    if (pendingResize) next.pendingResize = pendingResize
+    return next
+  }
+
   // The user fullscreened/maximized the player on purpose — hands off.
-  if (fullscreenLevel(managed) >= 1)
-    return { commands: commands, state: { address: managed.address, cfgKey: cfgKey } }
+  if (fullscreenLevel(managed) >= 1) return { commands: commands, state: outState() }
 
   var adopting = state.address !== managed.address
   var hidden = managed.workspace && managed.workspace.name === HIDE_WORKSPACE
@@ -263,10 +295,8 @@ export function decide(state, snap, cfg) {
     return !monitorBlocked(m, clients, managed.address)
   })
 
-  var a = managed.address
-
   if (hidden) {
-    if (eligible.length === 0) return { commands: commands, state: { address: a, cfgKey: cfgKey } }
+    if (eligible.length === 0) return { commands: commands, state: outState() }
     // Restore onto the focused monitor when possible, else any unblocked one.
     var target = eligible.filter(function (m) { return m.focused })[0] || eligible[0]
     commands.push({ type: "workspace", address: a, target: target.activeWorkspace.id })
@@ -275,7 +305,7 @@ export function decide(state, snap, cfg) {
     // resized by hand); only re-place it.
     var restoreRect = anchorRect(workArea(target, cfg.margin), cfg.positions[0], managed.size)
     commands.push({ type: "move", address: a, x: restoreRect.x, y: restoreRect.y })
-    return { commands: commands, state: { address: a, cfgKey: cfgKey } }
+    return { commands: commands, state: outState() }
   }
 
   if (eligible.length === 0) {
@@ -283,14 +313,25 @@ export function decide(state, snap, cfg) {
       commands.push({ type: "pin", address: a, on: false })
       commands.push({ type: "workspace", address: a, target: HIDE_WORKSPACE })
     }
-    return { commands: commands, state: { address: a, cfgKey: cfgKey } }
+    return { commands: commands, state: outState() }
   }
+
+  // A size that differs from what we last asked for, with no resize in
+  // flight, is the user's choice — remember it so the next player opens at
+  // that size. Resizing back to cfg.size by hand forgets it.
+  if (!adopting && !cfgChanged && !pendingResize && managed.floating &&
+      !sameSize(managed.size, userSize || cfg.size))
+    userSize = sameSize(managed.size, cfg.size) ? undefined : [managed.size[0], managed.size[1]]
+
+  var wantSize = userSize || cfg.size
 
   if (adopting || cfgChanged) {
     if (!managed.floating) commands.push({ type: "float", address: a })
     if (!managed.pinned) commands.push({ type: "pin", address: a, on: true })
-    if (managed.size[0] !== cfg.size[0] || managed.size[1] !== cfg.size[1])
-      commands.push({ type: "resize", address: a, w: cfg.size[0], h: cfg.size[1] })
+    if (!sameSize(managed.size, wantSize)) {
+      commands.push({ type: "resize", address: a, w: wantSize[0], h: wantSize[1] })
+      pendingResize = { to: wantSize, from: [managed.size[0], managed.size[1]] }
+    }
   }
 
   var floaterMonitorBlocked = !eligible.some(function (m) { return m.id === managed.monitor })
@@ -309,11 +350,11 @@ export function decide(state, snap, cfg) {
       overlapsFocus = overlapArea(windowRect(managed), windowRect(active)) > 0
     if (mustPlace || overlapsFocus) {
       var willResize = commands.some(function (c) { return c.type === "resize" })
-      var rect = choosePlacement(managed, mustPlace, snap, cfg, willResize ? cfg.size : managed.size)
+      var rect = choosePlacement(managed, mustPlace, snap, cfg, willResize ? wantSize : managed.size)
       if (rect && !samePoint(rect, windowRect(managed)))
         commands.push({ type: "move", address: a, x: rect.x, y: rect.y })
     }
   }
 
-  return { commands: commands, state: { address: a, cfgKey: cfgKey } }
+  return { commands: commands, state: outState() }
 }

@@ -15,6 +15,12 @@ Item {
 
   readonly property var config: Logic.normalizeConfig(pluginEntry())
   property var floaterState: ({})
+  // Last persisted user-set size ([w, h] or null) and whether the state file
+  // has been read yet; the first probe waits for it so an adopt does not race
+  // the remembered size.
+  property var savedSize: null
+  property bool stateLoaded: false
+  property string pendingWrite: ""
 
   function pluginEntry() {
     var cfg = shell && shell.shellConfig ? shell.shellConfig : null
@@ -49,7 +55,7 @@ Item {
     id: debounce
     interval: 150
     onTriggered: {
-      if (probe.running) restart()
+      if (!root.stateLoaded || probe.running) restart()
       else probe.running = true
     }
   }
@@ -76,6 +82,53 @@ Item {
     id: dispatcher
   }
 
+  // The user's hand-set player size is remembered across window and shell
+  // restarts in $XDG_STATE_HOME/youtube-floater/state.json.
+  Process {
+    id: stateLoader
+    running: true
+    command: ["bash", "-c",
+      'cat "${XDG_STATE_HOME:-$HOME/.local/state}/youtube-floater/state.json" 2>/dev/null || true']
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.loadPersisted(text)
+    }
+  }
+
+  Process {
+    id: statePersister
+    onExited: (code, status) => root.flushWrite()
+  }
+
+  function loadPersisted(text) {
+    var size = null
+    try {
+      var s = JSON.parse(text).userSize
+      if (Array.isArray(s) && s.length === 2 && Number(s[0]) > 0 && Number(s[1]) > 0)
+        size = [Number(s[0]), Number(s[1])]
+    } catch (e) {}
+    savedSize = size
+    if (size) floaterState = { userSize: size }
+    stateLoaded = true
+    debounce.restart()
+  }
+
+  function persistUserSize(size) {
+    if (JSON.stringify(size) === JSON.stringify(savedSize)) return
+    savedSize = size
+    pendingWrite = JSON.stringify({ userSize: size })
+    flushWrite()
+  }
+
+  function flushWrite() {
+    if (pendingWrite === "" || statePersister.running) return
+    statePersister.command = ["bash", "-c",
+      'dir="${XDG_STATE_HOME:-$HOME/.local/state}/youtube-floater"; mkdir -p "$dir" && printf %s "$1" > "$dir/state.json"',
+      "youtube-floater", pendingWrite]
+    pendingWrite = ""
+    statePersister.running = true
+  }
+
   function evaluate(json) {
     var snap = null
     try {
@@ -87,6 +140,7 @@ Item {
 
     var result = Logic.decide(root.floaterState, snap, root.config)
     root.floaterState = result.state
+    persistUserSize(result.state.userSize || null)
     if (result.commands.length === 0) return
 
     var script = Logic.commandsToLua(result.commands)

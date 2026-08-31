@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 (2026-08-31)
+
+- Remember the player size the user sets by hand: a manual resize now
+  persists across window closes and shell restarts
+  (`$XDG_STATE_HOME/youtube-floater/state.json`) and is used instead of the
+  configured `size` when adopting the next player. Resizing back to the
+  configured size, or editing `size` in the config, forgets it.
+
 ## 0.1.0 (2026-08-31)
 
 - Initial release: auto-adopt YouTube webapp / Picture-in-Picture windows,

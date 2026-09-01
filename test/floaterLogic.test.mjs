@@ -4,7 +4,7 @@ import {
   DEFAULTS, HIDE_WORKSPACE,
   normalizeConfig, matchWindow, fullscreenLevel,
   monitorRect, workArea, anchorRect, overlapArea,
-  decide, commandsToLua,
+  herdrFocusRect, proportionalSize, decide, commandsToLua,
 } from "../floaterLogic.mjs"
 
 const CFG = normalizeConfig({})
@@ -38,6 +38,22 @@ function tile(overrides) {
     at: [8, 30], size: [1016, 1114],
     workspace: { id: 1, name: "1" }, monitor: 0,
   }, overrides)
+}
+
+function herdr(overrides) {
+  const layout = Object.assign({
+    area: { x: 28, y: 1, width: 178, height: 55 },
+    focused_pane_id: "w1:p2",
+    panes: [
+      { pane_id: "w1:p1", focused: false, rect: { x: 28, y: 1, width: 89, height: 55 } },
+      { pane_id: "w1:p2", focused: true, rect: { x: 117, y: 1, width: 89, height: 55 } },
+    ],
+    tab_id: "w1:t1", workspace_id: "w1", zoomed: false,
+  }, overrides)
+  return {
+    id: "cli:api:snapshot",
+    result: { snapshot: { focused_workspace_id: "w1", focused_tab_id: "w1:t1", layouts: [layout] } },
+  }
 }
 
 test("normalizeConfig falls back to defaults on bad input", () => {
@@ -100,6 +116,26 @@ test("overlapArea", () => {
   assert.equal(overlapArea({ x: 0, y: 0, w: 10, h: 10 }, { x: 10, y: 0, w: 10, h: 10 }), 0)
 })
 
+test("keeps the configured ratio using the dimension that changed", () => {
+  assert.deepEqual(proportionalSize([580, 270], [480, 270], [480, 270]), [580, 326])
+  assert.deepEqual(proportionalSize([480, 370], [480, 270], [480, 270]), [658, 370])
+  assert.deepEqual(proportionalSize([580, 326], [480, 270], [480, 270]), [580, 326])
+})
+
+test("maps Herdr's focused split pane from cells to the terminal window", () => {
+  const terminal = tile({ at: [12, 38], size: [1576, 950] })
+  assert.deepEqual(herdrFocusRect(terminal, herdr()), { x: 907, y: 55, w: 681, h: 933 })
+})
+
+test("uses the whole terminal when Herdr has only one pane", () => {
+  const terminal = tile({ at: [12, 38], size: [1576, 950] })
+  const single = herdr({
+    focused_pane_id: "w1:p1",
+    panes: [{ pane_id: "w1:p1", focused: true, rect: { x: 28, y: 1, width: 178, height: 55 } }],
+  })
+  assert.equal(herdrFocusRect(terminal, single), null)
+})
+
 test("adopts a matching tiled window: float, pin, resize, place", () => {
   const yt = win({ floating: false, pinned: false, at: [8, 30], size: [1016, 1114] })
   const snap = { clients: [yt, tile({ at: [1032, 30], size: [1008, 1114], address: "0xccc" })], monitors: [monitor()], active: null }
@@ -135,6 +171,14 @@ test("dodges to the next anchor when the focused window overlaps it", () => {
   const yt = win({ at: [1556, 34] })
   const focus = tile({ at: [1032, 30], size: [1008, 1114] })
   const snap = { clients: [yt, focus], monitors: [monitor()], active: focus }
+  const res = decide({ address: "0xaaa" }, snap, CFG)
+  assert.deepEqual(res.commands, [{ type: "move", address: "0xaaa", x: 12, y: 34 }])
+})
+
+test("dodges away from the focused Herdr pane instead of the whole terminal", () => {
+  const yt = win({ at: [1556, 34] })
+  const terminal = tile({ at: [12, 38], size: [1576, 950] })
+  const snap = { clients: [yt, terminal], monitors: [monitor()], active: terminal, herdr: herdr() }
   const res = decide({ address: "0xaaa" }, snap, CFG)
   assert.deepEqual(res.commands, [{ type: "move", address: "0xaaa", x: 12, y: 34 }])
 })
@@ -247,6 +291,25 @@ test("resizing back to cfg.size by hand forgets the remembered size", () => {
   const res = decide({ address: "0xaaa", cfgKey: CFG_KEY, userSize: [800, 450] }, snap, CFG)
   assert.deepEqual(res.commands, [])
   assert.deepEqual(res.state, { address: "0xaaa", cfgKey: CFG_KEY })
+})
+
+test("corrects a SUPER +/- width resize to the configured media ratio", () => {
+  const yt = win({ size: [580, 270] })
+  const snap = { clients: [yt], monitors: [monitor()], active: yt }
+  const res = decide({ address: "0xaaa", cfgKey: CFG_KEY, userSize: [480, 270] }, snap, CFG)
+  assert.deepEqual(res.commands, [{ type: "resize", address: "0xaaa", w: 580, h: 326 }])
+  assert.deepEqual(res.state, {
+    address: "0xaaa", cfgKey: CFG_KEY, userSize: [580, 326],
+    pendingResize: { to: [580, 326], from: [580, 270] },
+  })
+})
+
+test("repairs a remembered off-ratio PiP size", () => {
+  const yt = win({ size: [580, 370] })
+  const snap = { clients: [yt], monitors: [monitor()], active: yt }
+  const res = decide({ address: "0xaaa", cfgKey: CFG_KEY, userSize: [580, 370] }, snap, CFG)
+  assert.deepEqual(res.commands, [{ type: "resize", address: "0xaaa", w: 580, h: 326 }])
+  assert.deepEqual(res.state.userSize, [580, 326])
 })
 
 test("editing size in config overrides the remembered size", () => {

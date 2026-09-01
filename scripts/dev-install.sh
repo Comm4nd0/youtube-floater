@@ -12,8 +12,9 @@ omarchy plugin validate "$SRC"
 
 mkdir -p "$DEST"
 rsync -a --delete \
-  --exclude '.git' --exclude 'node_modules' --exclude 'test' --exclude 'scripts' \
+  --exclude '.git' --exclude 'node_modules' --exclude 'test' --exclude 'scripts/dev-install.sh' \
   "$SRC/" "$DEST/"
 
 echo "Installed to $DEST"
 echo "Enable with: omarchy plugin enable $PLUGIN_ID"
+echo "Remount service changes with: omarchy restart shell"

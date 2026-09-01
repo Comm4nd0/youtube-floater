@@ -129,6 +129,54 @@ export function activeWindow(snap) {
   return a && a.address && Array.isArray(a.at) && Array.isArray(a.size) ? a : null
 }
 
+// Herdr exposes pane geometry in terminal cells. Map the focused pane back to
+// the Hyprland client's logical-pixel rect so placement can avoid the pane the
+// user is actually working in instead of treating the whole terminal as busy.
+// A single pane (and a zoomed pane) intentionally falls back to the full
+// window: there is no inactive subdivision for the floater to occupy.
+export function herdrFocusRect(win, response) {
+  var snap = response && response.result ? response.result.snapshot : null
+  var layouts = snap && Array.isArray(snap.layouts) ? snap.layouts : []
+  var layout = null
+  for (var i = 0; i < layouts.length; i++) {
+    if (layouts[i].workspace_id === snap.focused_workspace_id &&
+        layouts[i].tab_id === snap.focused_tab_id) {
+      layout = layouts[i]
+      break
+    }
+  }
+  if (!layout || layout.zoomed || !Array.isArray(layout.panes) || layout.panes.length < 2)
+    return null
+
+  var pane = null
+  for (var j = 0; j < layout.panes.length; j++) {
+    if (layout.panes[j].pane_id === layout.focused_pane_id || layout.panes[j].focused) {
+      pane = layout.panes[j]
+      break
+    }
+  }
+  var area = layout.area
+  var rect = pane ? pane.rect : null
+  var cols = area ? Number(area.x) + Number(area.width) : 0
+  var rows = area ? Number(area.y) + Number(area.height) : 0
+  if (!rect || !Array.isArray(win.at) || !Array.isArray(win.size) ||
+      !(cols > 0) || !(rows > 0) || !(Number(rect.width) > 0) || !(Number(rect.height) > 0))
+    return null
+
+  return {
+    x: Math.round(win.at[0] + win.size[0] * Number(rect.x) / cols),
+    y: Math.round(win.at[1] + win.size[1] * Number(rect.y) / rows),
+    w: Math.round(win.size[0] * Number(rect.width) / cols),
+    h: Math.round(win.size[1] * Number(rect.height) / rows),
+  }
+}
+
+function focusedRect(snap, managedAddress) {
+  var active = activeWindow(snap)
+  if (!active || active.address === managedAddress || fullscreenLevel(active) >= 2) return null
+  return herdrFocusRect(active, snap.herdr) || windowRect(active)
+}
+
 function samePoint(a, b) {
   return Math.abs(a.x - b.x) <= 2 && Math.abs(a.y - b.y) <= 2
 }
@@ -139,6 +187,28 @@ function validSize(s) {
 
 function sameSize(a, b) {
   return a[0] === b[0] && a[1] === b[1]
+}
+
+function sameAspect(size, ratioSize, tolerance) {
+  var crossError = Math.abs(size[0] * ratioSize[1] - size[1] * ratioSize[0])
+  return crossError <= Math.max(ratioSize[0], ratioSize[1]) * tolerance
+}
+
+// Preserve the configured media ratio after a manual resize. Hyprland's
+// SUPER +/- bindings change only the width, while their shifted variants
+// change only the height. For a mouse resize, whichever axis moved farther
+// proportionally becomes the controlling dimension.
+export function proportionalSize(size, previous, ratioSize) {
+  if (!validSize(size) || !validSize(ratioSize)) return size
+  if (sameAspect(size, ratioSize, 2)) return [size[0], size[1]]
+
+  previous = validSize(previous) ? previous : size
+  var dw = Math.abs(size[0] - previous[0]) / previous[0]
+  var dh = Math.abs(size[1] - previous[1]) / previous[1]
+  var ratio = ratioSize[0] / ratioSize[1]
+  if (dh > dw)
+    return [Math.max(1, Math.round(size[1] * ratio)), size[1]]
+  return [size[0], Math.max(1, Math.round(size[0] / ratio))]
 }
 
 // State to keep when there is no managed window: only the remembered
@@ -205,9 +275,7 @@ function monitorBlocked(mon, clients, managedAddress) {
 // window's real size normally, the target size when a resize is being issued —
 // anchoring with the wrong one would hang the window off the monitor edge.
 function choosePlacement(managed, mustPlace, snap, cfg, size) {
-  var active = activeWindow(snap)
-  var focused = active && active.address !== managed.address ? active : null
-  var focusRect = focused && fullscreenLevel(focused) < 2 ? windowRect(focused) : null
+  var focusRect = focusedRect(snap, managed.address)
   var current = windowRect(managed)
 
   // Monitors in preference order: the floater's current one first.
@@ -317,13 +385,23 @@ export function decide(state, snap, cfg) {
   }
 
   // A size that differs from what we last asked for, with no resize in
-  // flight, is the user's choice — remember it so the next player opens at
-  // that size. Resizing back to cfg.size by hand forgets it.
-  if (!adopting && !cfgChanged && !pendingResize && managed.floating &&
-      !sameSize(managed.size, userSize || cfg.size))
-    userSize = sameSize(managed.size, cfg.size) ? undefined : [managed.size[0], managed.size[1]]
+  // flight, is the user's choice. Keep the configured media ratio while
+  // retaining the dimension the user changed, then remember the result.
+  // This also repairs a previously persisted off-ratio size.
+  if (!adopting && !cfgChanged && !pendingResize && managed.floating) {
+    var previousSize = userSize || cfg.size
+    if (!sameSize(managed.size, previousSize) || !sameAspect(managed.size, cfg.size, 2)) {
+      var chosenSize = proportionalSize(managed.size, previousSize, cfg.size)
+      userSize = sameSize(chosenSize, cfg.size) ? undefined : chosenSize
+      if (!sameSize(chosenSize, managed.size)) {
+        commands.push({ type: "resize", address: a, w: chosenSize[0], h: chosenSize[1] })
+        pendingResize = { to: chosenSize, from: [managed.size[0], managed.size[1]] }
+      }
+    }
+  }
 
   var wantSize = userSize || cfg.size
+  if (adopting && userSize) wantSize = userSize = proportionalSize(userSize, userSize, cfg.size)
 
   if (adopting || cfgChanged) {
     if (!managed.floating) commands.push({ type: "float", address: a })
@@ -346,8 +424,7 @@ export function decide(state, snap, cfg) {
     })
     var mustPlace = adopting || floaterMonitorBlocked || cfgChanged || offScreen
     var overlapsFocus = false
-    if (!mustPlace && active !== null && active.address !== managed.address)
-      overlapsFocus = overlapArea(windowRect(managed), windowRect(active)) > 0
+    if (!mustPlace) overlapsFocus = overlapArea(windowRect(managed), focusedRect(snap, managed.address)) > 0
     if (mustPlace || overlapsFocus) {
       var willResize = commands.some(function (c) { return c.type === "resize" })
       var rect = choosePlacement(managed, mustPlace, snap, cfg, willResize ? wantSize : managed.size)

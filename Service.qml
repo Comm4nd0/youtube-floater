@@ -21,6 +21,8 @@ Item {
   property var savedSize: null
   property bool stateLoaded: false
   property string pendingWrite: ""
+  property bool herdrActive: false
+  property bool floaterFocused: false
 
   function pluginEntry() {
     var cfg = shell && shell.shellConfig ? shell.shellConfig : null
@@ -60,6 +62,16 @@ Item {
     }
   }
 
+  // Herdr pane focus and keyboard-driven PiP resizes happen inside an existing
+  // Hyprland client. Poll only while either interaction is active.
+  Timer {
+    id: geometryPoll
+    interval: 500
+    repeat: true
+    running: root.herdrActive || root.floaterFocused
+    onTriggered: debounce.restart()
+  }
+
   onConfigChanged: debounce.restart()
   Component.onCompleted: debounce.restart()
 
@@ -68,7 +80,11 @@ Item {
     command: ["bash", "-c",
       "c=$(hyprctl -j clients); m=$(hyprctl -j monitors); a=$(hyprctl -j activewindow); " +
       "case $a in '{'*) ;; *) a=null;; esac; " +
-      "printf '{\"clients\":%s,\"monitors\":%s,\"active\":%s}' \"$c\" \"$m\" \"$a\""]
+      "h=null; pid=$(printf %s \"$a\" | jq -r '.pid // empty' 2>/dev/null); " +
+      "if [ -n \"$pid\" ] && pgrep -P \"$pid\" -x herdr >/dev/null 2>&1; then " +
+      "h=$(herdr api snapshot 2>/dev/null || true); fi; " +
+      "case $h in '{'*) ;; *) h=null;; esac; " +
+      "printf '{\"clients\":%s,\"monitors\":%s,\"active\":%s,\"herdr\":%s}' \"$c\" \"$m\" \"$a\" \"$h\""]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.evaluate(text)
@@ -138,8 +154,11 @@ Item {
       return
     }
 
+    root.herdrActive = !!snap.herdr
+
     var result = Logic.decide(root.floaterState, snap, root.config)
     root.floaterState = result.state
+    root.floaterFocused = !!(snap.active && snap.active.address === result.state.address)
     persistUserSize(result.state.userSize || null)
     if (result.commands.length === 0) return
 

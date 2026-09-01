@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Avoid only the focused Herdr pane when a terminal tab is split, while
+  retaining normal overlay behavior for single-pane and zoomed tabs.
+- Preserve the configured media ratio after manual player resizes.
+- Add an optional `Super -` / `Super +` helper for fine ratio-preserving PiP
+  steps without changing Omarchy's resize behavior for ordinary windows.
+
 ## 0.2.0 (2026-08-31)
 
 - Remember the player size the user sets by hand: a manual resize now
